@@ -2,6 +2,8 @@
 
 A monitoring agent for humanitarian assistance and disaster response (HADR).
 
+HADR is the operational field of responding to natural disasters — earthquakes, cyclones, floods, volcanoes — with relief, logistics and coordination. The first thing any response team needs is situational awareness: what happened, where, how bad, who is affected. That awareness comes from public disaster feeds like GDACS, USGS and ReliefWeb (see `feeds/`), and it is traditionally condensed by a human into a daily situation report, or *sitrep*. This project builds an agent that does that job.
+
 ## The end state
 
 By Wednesday afternoon this repository contains an agent that:
