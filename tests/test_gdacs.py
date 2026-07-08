@@ -2,8 +2,9 @@ import json
 from pathlib import Path
 
 import pytest
+import requests
 
-from sitrep.gdacs import FeedError, decode_payload, parse_events
+from sitrep.gdacs import FeedError, decode_payload, fetch_events, parse_events
 from sitrep.model import ALERT_LEVEL_SEVERITY
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -48,6 +49,15 @@ def test_garbage_payload_raises_feed_error():
 def test_malformed_collections_raise_feed_error(payload):
     with pytest.raises(FeedError):
         decode_payload(payload)
+
+
+def test_network_error_raises_feed_error(monkeypatch):
+    def boom(*args, **kwargs):
+        raise requests.ConnectionError("connection refused")
+
+    monkeypatch.setattr(requests, "get", boom)
+    with pytest.raises(FeedError, match="GDACS fetch failed"):
+        fetch_events()
 
 
 def test_broken_feature_is_skipped_not_fatal():

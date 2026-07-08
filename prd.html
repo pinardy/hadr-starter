@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PRD — HADR Sitrep Agent</title>
+<style>
+  :root {
+    --ink: #1a1f24; --muted: #5c6670; --line: #e3e7ea; --bg: #ffffff;
+    --accent: #0b5cab;
+    --red: #c0392b; --orange: #d97b0d; --yellow: #b8960c; --green: #2e7d32; --grey: #78838d;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 780px; margin: 0 auto; padding: 3rem 1.5rem 5rem; }
+  h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .3rem; }
+  .subtitle { color: var(--muted); margin: 0 0 2.2rem; }
+  h2 { font-size: 1.25rem; margin: 2.6rem 0 .8rem; padding-top: 1.2rem; border-top: 1px solid var(--line); }
+  h3 { font-size: 1.02rem; margin: 1.6rem 0 .5rem; }
+  p, li { color: var(--ink); }
+  li { margin: .25rem 0; }
+  code { font: .88em ui-monospace, "SF Mono", Menlo, monospace; background: #f2f4f6; padding: .1em .35em; border-radius: 4px; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .93rem; }
+  th, td { text-align: left; padding: .5rem .7rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; font-size: .82rem; text-transform: uppercase; letter-spacing: .04em; }
+  .chip { display: inline-block; padding: .05em .55em; border-radius: 999px; font-size: .8rem; font-weight: 600; color: #fff; }
+  .chip.red { background: var(--red); } .chip.orange { background: var(--orange); }
+  .chip.yellow { background: var(--yellow); } .chip.green { background: var(--green); }
+  .chip.grey { background: var(--grey); }
+  .callout { border-left: 4px solid var(--accent); background: #f4f8fc; padding: .8rem 1rem; margin: 1.2rem 0; border-radius: 0 6px 6px 0; }
+  .callout strong:first-child { color: var(--accent); }
+  .slice { border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.2rem; margin: 1rem 0; }
+  .slice h3 { margin: 0 0 .4rem; }
+  .slice .demo { color: var(--muted); font-size: .92rem; margin: .5rem 0 0; }
+  .demo strong { color: var(--ink); }
+  .meta { color: var(--muted); font-size: .9rem; }
+  ol.flow li { margin: .45rem 0; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>HADR Sitrep Agent — PRD</h1>
+<p class="subtitle">Day-1 product design · drafted 8 Jul 2026 · owner: pinardy</p>
+
+<h2 id="problem">1. Problem &amp; product</h2>
+<p>Ops and response teams start each day by asking: <em>what happened, where, how bad, who is affected — and what changed since yesterday?</em> Today a human condenses GDACS, USGS and ReliefWeb into a morning situation report. This agent does that job.</p>
+<p><strong>The product:</strong> an unattended, scheduled agent that watches the three feeds, resolves them into one deduplicated picture, and publishes a morning sitrep to <code>dashboard.html</code> at <strong>08:30 Singapore time</strong>. When nothing significant happened or changed, it stays quiet.</p>
+<ul>
+  <li><strong>Audience:</strong> ops/response team — the sitrep is for people who act, so signal-to-noise and honest severity beat completeness.</li>
+  <li><strong>Posture:</strong> tiered. Report fast on model estimates (GDACS alert levels, USGS PAGER), clearly labelled as unconfirmed; upgrade to confirmed when ReliefWeb's humans curate a disaster entry.</li>
+  <li><strong>Scope:</strong> all six GDACS hazard types (EQ, TC, FL, VO, WF, DR), global.</li>
+  <li><strong>Two outputs:</strong> the human-facing sitrep (<code>dashboard.html</code>) and the machine-facing canonical event store (<code>events.json</code>) it is rendered from — the "API" other tools can consume.</li>
+</ul>
+
+<h2 id="model">2. The core object: an Incident</h2>
+<p>The three feeds are epistemically different: GDACS is a <em>model's guess</em>, USGS is an <em>instrument reading under continuous revision</em>, ReliefWeb is a <em>newsroom</em>. The agent therefore never republishes feed items directly. It maintains its own canonical <strong>Incident</strong> record, with feed items attached as source observations.</p>
+<table>
+  <tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td><code>incident_id</code></td><td>Our own stable ID. Never a feed ID — feed IDs churn (USGS preferred id flips between networks; GDACS episodes multiply).</td></tr>
+  <tr><td><code>hazard</code>, <code>geometry</code>, <code>countries</code></td><td>Normalised type, point/track, ISO3 list.</td></tr>
+  <tr><td><code>severity</code></td><td>Our normalised scale (§3), derived from the strongest current signal.</td></tr>
+  <tr><td><code>lifecycle</code></td><td><code>detected → impact_estimated → confirmed → downgraded | closed</code></td></tr>
+  <tr><td><code>sources[]</code></td><td>Every observation: GDACS event+episode IDs, the full USGS <code>ids</code> set (not just <code>id</code>), ReliefWeb disaster + GLIDE number, each with raw payload and <code>seen_at</code>.</td></tr>
+  <tr><td><code>history[]</code></td><td>Append-only log of state changes — the sitrep reports <em>diffs</em>, not snapshots.</td></tr>
+</table>
+
+<h3>Deduplication rules</h3>
+<ul>
+  <li><strong>GDACS ↔ USGS earthquakes merge by construction:</strong> GDACS EQ events are NEIC/USGS-derived (the feed's own <code>source: "NEIC"</code> says so). Match on hazard + time window (±10 min) + distance (≤100 km) + magnitude (±0.5).</li>
+  <li><strong>USGS internal identity:</strong> match on intersection of the <code>ids</code> set, never <code>id</code> equality.</li>
+  <li><strong>GLIDE numbers are the eventual join key</strong> (all three feeds carry them) but arrive late or never — use them to <em>backfill and confirm</em> merges, not to perform realtime matching.</li>
+</ul>
+
+<h3>Mutation policy — what happens when a published event changes</h3>
+<p>All three feeds rewrite their past: USGS revises magnitudes for months and deletes false triggers; GDACS alert colours change across episodes; ReliefWeb entries move <code>alert → current → past</code>. Policy:</p>
+<ul>
+  <li>The store is append-only observations plus a materialised current state; nothing is silently overwritten.</li>
+  <li>The sitrep carries explicit <strong>corrections</strong>: upgraded, downgraded, and withdrawn (deleted upstream) incidents each get a line. A downgrade is news, not an edit.</li>
+  <li>USGS deletions are detected by diffing against our stored state — deleted events silently vanish from the rolling feeds, so absence of a previously-seen ID inside its window is the signal.</li>
+  <li>GDACS: headline severity uses the <em>event-level</em> <code>alertlevel</code>; <code>episodealertlevel</code> churn (e.g. cyclone track bulletins) updates the record but only a colour change at event level triggers a sitrep line.</li>
+</ul>
+
+<h2 id="severity">3. Severity &amp; the noise filter</h2>
+<p>GDACS colours and PAGER colours are computed differently and are not interchangeable; magnitude alone is not impact. We define one scale and map into it:</p>
+<table>
+  <tr><th>Ours</th><th>GDACS</th><th>USGS / PAGER</th><th>ReliefWeb</th></tr>
+  <tr><td><span class="chip red">Critical</span></td><td>Red</td><td>PAGER red or orange</td><td>—</td></tr>
+  <tr><td><span class="chip orange">High</span></td><td>Orange</td><td>PAGER yellow</td><td>new disaster entry, status <code>alert</code>/<code>current</code></td></tr>
+  <tr><td><span class="chip yellow">Watch</span></td><td>Green but escalating (new episode, rising score)</td><td>M ≥ 6.0, PAGER pending (<code>alert: null</code>)</td><td>—</td></tr>
+  <tr><td><span class="chip grey">Tracked</span></td><td>Green</td><td>everything else global M ≥ 4.5</td><td>status <code>past</code></td></tr>
+</table>
+<p><strong>Sitrep inclusion:</strong> Watch and above, plus <em>any</em> state change to a previously reported incident. Tracked incidents live only in the event store. Sub-M4.5 US-network quakes are dropped at ingest — USGS global completeness only holds above ~M4.5, and keeping the dense US small-quake tail would skew everything.</p>
+<p><strong>Confidence labels:</strong> every sitrep line is tagged <em>model estimate</em> (GDACS/PAGER only — automatic, never human-reviewed) or <em>confirmed</em> (ReliefWeb curated). PAGER arrives ~30 minutes after an event first appears, so early quake lines may show "impact estimate pending".</p>
+<p><strong>Quiet rule:</strong> if no incident crosses the threshold and no state changed since the last sitrep, the agent writes a one-line "no significant changes" stamp and does not otherwise touch <code>dashboard.html</code>.</p>
+
+<h2 id="pipeline">4. Pipeline</h2>
+<ol class="flow">
+  <li><strong>Ingest</strong> — GDACS <code>geteventlist/EVENTS4APP</code> (GeoJSON); USGS <code>all_day.geojson</code> (+ <code>4.5_week</code> for lookback); ReliefWeb <code>disasters</code> RSS now, API v2 once the appname is approved. Conditional GET where supported; every parser tolerates garbage (GDACS is documented to intermittently serve NULL-filled 200s — keep last-good payload, retry next run).</li>
+  <li><strong>Normalise</strong> — feed items → source observations in one schema (UTC everywhere; feed timestamps mix epoch-ms and local-naive strings).</li>
+  <li><strong>Resolve</strong> — match observations to existing incidents (§2) or open new ones.</li>
+  <li><strong>Assess</strong> — recompute severity and lifecycle; diff against stored state to produce the change set.</li>
+  <li><strong>Render</strong> — change set + current picture → sitrep in <code>dashboard.html</code>; full state → <code>events.json</code>.</li>
+  <li><strong>Publish</strong> — commit; scheduled run at 08:30 SGT daily (more frequent polling is a later slice, not a v1 requirement — the rolling day-window feeds mean a daily run misses nothing that matters at sitrep cadence).</li>
+</ol>
+
+<h2 id="slices">5. Vertical slices (build order)</h2>
+
+<div class="slice">
+  <h3>Slice 1 — One feed, end to end</h3>
+  <p>GDACS → normalise → threshold filter → render a sitrep to <code>dashboard.html</code>. Run by hand. No store, no dedup.</p>
+  <p class="demo"><strong>Demo:</strong> open <code>dashboard.html</code>, see today's real GDACS orange/red events as a readable sitrep.</p>
+</div>
+
+<div class="slice">
+  <h3>Slice 2 — Second feed and deduplication</h3>
+  <p>Add USGS; introduce the Incident model and the GDACS↔USGS merge. PAGER/magnitude enrich quake lines.</p>
+  <p class="demo"><strong>Demo:</strong> a quake present in both feeds appears exactly once, citing both sources.</p>
+</div>
+
+<div class="slice">
+  <h3>Slice 3 — Memory and change detection</h3>
+  <p>Persist the event store; diff runs; sitrep gains <em>New / Upgraded / Downgraded / Withdrawn</em> sections; quiet rule works.</p>
+  <p class="demo"><strong>Demo:</strong> run twice with nothing new → second run reports "no significant changes". Simulate a magnitude revision → sitrep shows a correction, not a rewrite.</p>
+</div>
+
+<div class="slice">
+  <h3>Slice 4 — Confirmation tier</h3>
+  <p>ReliefWeb RSS ingestion; GLIDE-based linking; incidents flip to <em>confirmed</em>; confidence labels on every line.</p>
+  <p class="demo"><strong>Demo:</strong> a disaster reported days ago as a model estimate now shows "confirmed — ReliefWeb" with the curated summary.</p>
+</div>
+
+<div class="slice">
+  <h3>Slice 5 — Unattended operation</h3>
+  <p>08:30 SGT schedule; hardening: feed outage handling, malformed-payload tolerance, run logging to <code>implementation-notes.md</code>.</p>
+  <p class="demo"><strong>Demo:</strong> the morning sitrep appears without anyone touching the machine; a feed being down produces a note in the sitrep, not a crash.</p>
+</div>
+
+<div class="slice">
+  <h3>Slice 6 (stretch) — Consumers</h3>
+  <p>Stabilise <code>events.json</code> as a documented event stream; ReliefWeb API v2 (post-approval) for richer detail; region filters.</p>
+  <p class="demo"><strong>Demo:</strong> a second tool reads <code>events.json</code> and answers "what's active in the Pacific?".</p>
+</div>
+
+<h2 id="nongoals">6. Non-goals (v1)</h2>
+<ul>
+  <li><strong>Tsunami warnings.</strong> The USGS <code>tsunami</code> flag is not a warning; authoritative alerts live at tsunami.gov. We link, never assert.</li>
+  <li><strong>Conflict, epidemics, slow-onset food insecurity</strong> — only ReliefWeb covers these, at newsroom latency; out of scope for an alert-shaped v1.</li>
+  <li><strong>Minute-latency push alerting.</strong> The product is a daily sitrep; the architecture (store + diff) supports faster cadence later without redesign.</li>
+  <li><strong>Historical analytics</strong> beyond what the append-only store gives for free.</li>
+</ul>
+
+<h2 id="risks">7. Risks &amp; dependencies</h2>
+<table>
+  <tr><th>Risk</th><th>Mitigation</th></tr>
+  <tr><td>ReliefWeb appname approval is human-gated and pending</td><td><strong>Request submitted day 1.</strong> Build Slice 4 on the no-auth RSS feed; the API adds fields (status, taxonomy, body) but nothing slice-blocking.</td></tr>
+  <tr><td>GDACS serves intermittent malformed payloads; ToS guarantees no uptime</td><td>Last-good caching, per-feed failure isolation, sitrep notes degraded sources.</td></tr>
+  <tr><td>Feed semantics drift (v1 → v2 style breaks)</td><td>Raw payloads stored verbatim in <code>sources[]</code>; normalisation is replayable.</td></tr>
+  <tr><td>Alert fatigue from cyclone episode churn</td><td>Event-level colour changes only (§2 mutation policy).</td></tr>
+</table>
+
+<h2 id="acceptance">8. Acceptance criteria</h2>
+<ul>
+  <li>Sitrep published at 08:30 SGT on schedule, two consecutive unattended days.</li>
+  <li>Every GDACS orange/red and PAGER yellow+ event worldwide appears in the sitrep; no earthquake appears twice.</li>
+  <li>An upstream revision (colour change, magnitude revision, deletion) produces an explicit correction line in the next sitrep.</li>
+  <li>A no-news day produces the quiet stamp and no other changes.</li>
+  <li><code>events.json</code> validates against its documented schema on every run.</li>
+</ul>
+
+<p class="meta">Feed research: <code>feeds/*.md</code> (verified 6–7 Jul 2026) and the day-0 blindspot review. Companion artefacts: <code>system-view.html</code> (architecture), <code>implementation-notes.md</code> (decisions log).</p>
+
+</main>
+</body>
+</html>

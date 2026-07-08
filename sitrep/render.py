@@ -102,6 +102,6 @@ def _event_card(event: NormalizedEvent) -> str:
         f'<span class="tag">model estimate</span></h3>\n'
         f"<p>{html.escape(event.hazard_label)} · {html.escape(where)} · "
         f"alert score {event.alert_score:g}{glide}</p>\n"
-        f"<p>{html.escape(event.from_date)} → {html.escape(event.to_date)} · {link}</p>\n"
+        f"<p>{html.escape(event.from_date)} → {html.escape(event.to_date)} (UTC) · {link}</p>\n"
         f"</div>"
     )

@@ -41,6 +41,8 @@ def test_orange_and_red_shown_green_hidden():
     assert "Orange Flood" in html
     assert "Green Quake" not in html
     assert "1 further event(s) at Green alert level" in html
+    # event dates are feed values, labelled UTC to avoid misreading as SGT
+    assert "(UTC)" in html
 
 
 def test_green_only_renders_quiet_line():
