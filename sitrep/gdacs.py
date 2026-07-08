@@ -1,27 +1,25 @@
 """GDACS feed client: fetch and parse EVENTS4APP GeoJSON into normalised events.
 
-GDACS intermittently serves HTTP 200 with NULL-filled or truncated payloads
-(prd.html §7), so anything malformed raises FeedError — the caller must never
-render a sitrep from a half-parsed feed. Individual broken features are
-skipped with a warning; a broken collection is fatal.
+Individual broken features are skipped with a warning; an unusable collection
+raises FeedError (see sitrep.geojson) — the caller must never render a sitrep
+from a half-parsed feed.
 """
 
 from __future__ import annotations
 
-import json
 import logging
+from datetime import datetime, timezone
 
 import requests
 
+from sitrep.geojson import FeedError, decode_payload
 from sitrep.model import ALERT_LEVEL_SEVERITY, NormalizedEvent
 
 EVENTS_URL = "https://www.gdacs.org/gdacsapi/api/events/geteventlist/EVENTS4APP"
 
 log = logging.getLogger(__name__)
 
-
-class FeedError(Exception):
-    """The feed response is unusable in its entirety."""
+__all__ = ["EVENTS_URL", "FeedError", "fetch_events", "parse_events"]
 
 
 def fetch_events(url: str = EVENTS_URL, timeout: int = 30) -> dict:
@@ -30,19 +28,7 @@ def fetch_events(url: str = EVENTS_URL, timeout: int = 30) -> dict:
         response.raise_for_status()
     except requests.RequestException as exc:
         raise FeedError(f"GDACS fetch failed: {exc}") from exc
-    return decode_payload(response.content)
-
-
-def decode_payload(payload: bytes) -> dict:
-    if b"\x00" in payload:
-        raise FeedError("GDACS payload contains NULL bytes (known glitch window)")
-    try:
-        raw = json.loads(payload.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise FeedError(f"GDACS payload is not valid JSON: {exc}") from exc
-    if not isinstance(raw, dict) or not isinstance(raw.get("features"), list):
-        raise FeedError("GDACS payload is not a GeoJSON FeatureCollection")
-    return raw
+    return decode_payload(response.content, feed="GDACS")
 
 
 def parse_events(raw: dict) -> list[NormalizedEvent]:
@@ -81,6 +67,7 @@ def _parse_feature(feature: object) -> NormalizedEvent | None:
         if isinstance(coordinates, list) and len(coordinates) >= 2:
             lon, lat = coordinates[0], coordinates[1]
 
+    from_date = str(props.get("fromdate") or "")
     urls = props.get("url") if isinstance(props.get("url"), dict) else {}
     return NormalizedEvent(
         hazard=str(hazard),
@@ -93,10 +80,36 @@ def _parse_feature(feature: object) -> NormalizedEvent | None:
         event_id=int(event_id),
         episode_id=int(props.get("episodeid") or 0),
         glide=str(props.get("glide") or ""),
-        from_date=str(props.get("fromdate") or ""),
+        from_date=from_date,
         to_date=str(props.get("todate") or ""),
         modified=str(props.get("datemodified") or ""),
         lat=lat,
         lon=lon,
         report_url=str(urls.get("report") or ""),
+        feed="gdacs",
+        magnitude=_magnitude(props, hazard),
+        pager_alert=None,
+        event_time=_event_time(from_date),
+        source_ids=(str(event_id),),
     )
+
+
+def _magnitude(props: dict, hazard: object) -> float | None:
+    # severitydata.severity is only a magnitude for earthquakes; for other
+    # hazards it is wind speed, discharge, etc.
+    if hazard != "EQ":
+        return None
+    severity_data = props.get("severitydata")
+    if isinstance(severity_data, dict) and isinstance(
+        severity_data.get("severity"), (int, float)
+    ):
+        return float(severity_data["severity"])
+    return None
+
+
+def _event_time(from_date: str) -> datetime | None:
+    # EVENTS4APP fromdate is a naive ISO string in UTC
+    try:
+        return datetime.fromisoformat(from_date).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None

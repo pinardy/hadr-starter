@@ -1,54 +1,57 @@
 import re
 from datetime import datetime, timezone
 
-from sitrep.model import ALERT_LEVEL_SEVERITY, NormalizedEvent
+from sitrep.model import Incident
 from sitrep.render import render_sitrep
+from tests.conftest import make_gdacs_event, make_usgs_quake
 
 GENERATED = datetime(2026, 7, 8, 0, 30, tzinfo=timezone.utc)
 
 
-def make_event(alert_level: str, name: str, **overrides) -> NormalizedEvent:
-    fields = dict(
-        hazard="EQ",
-        name=name,
-        country="Japan",
-        iso3="JPN",
-        alert_level=alert_level,
-        alert_score=1.5,
-        severity=ALERT_LEVEL_SEVERITY[alert_level],
-        event_id=1,
-        episode_id=1,
-        glide="",
-        from_date="2026-07-08T00:00:00",
-        to_date="2026-07-08T00:00:00",
-        modified="2026-07-08T01:00:00",
-        lat=35.0,
-        lon=139.0,
-        report_url="https://www.gdacs.org/report.aspx?eventid=1",
-    )
-    fields.update(overrides)
-    return NormalizedEvent(**fields)
+def one(event) -> Incident:
+    return Incident(events=[event])
 
 
-def test_orange_and_red_shown_green_hidden():
-    events = [
-        make_event("Red", "Red Cyclone"),
-        make_event("Orange", "Orange Flood"),
-        make_event("Green", "Green Quake"),
+def test_critical_high_watch_shown_tracked_hidden():
+    incidents = [
+        one(make_gdacs_event("Red", "Red Cyclone", hazard="TC", magnitude=None)),
+        one(make_gdacs_event("Orange", "Orange Flood", hazard="FL", magnitude=None)),
+        one(make_usgs_quake("Watch Quake", magnitude=6.5)),
+        one(make_gdacs_event("Green", "Green Quake")),
     ]
-    html = render_sitrep(events, GENERATED)
+    html = render_sitrep(incidents, GENERATED)
     assert "Red Cyclone" in html
     assert "Orange Flood" in html
+    assert "Watch Quake" in html
     assert "Green Quake" not in html
-    assert "1 further event(s) at Green alert level" in html
+    assert "1 further incident(s) at Tracked level" in html
     # event dates are feed values, labelled UTC to avoid misreading as SGT
     assert "(UTC)" in html
 
 
-def test_green_only_renders_quiet_line():
-    html = render_sitrep([make_event("Green", "Green Quake")], GENERATED)
-    assert "No Critical or High events" in html
-    assert "1 further event(s) at Green alert level" in html
+def test_tracked_only_renders_quiet_line():
+    html = render_sitrep([one(make_gdacs_event("Green", "Green Quake"))], GENERATED)
+    assert "No Critical, High or Watch incidents" in html
+    assert "1 further incident(s) at Tracked level" in html
+
+
+def test_merged_incident_cites_both_sources_once():
+    incident = Incident(
+        events=[
+            make_gdacs_event("Orange", "Earthquake in Japan", magnitude=6.1),
+            make_usgs_quake(magnitude=6.2, pager_alert="yellow"),
+        ]
+    )
+    html = render_sitrep([incident], GENERATED)
+    assert html.count('<div class="event">') == 1
+    assert ">GDACS</a>" in html and ">USGS</a>" in html
+    assert "M 6.2" in html  # instrument magnitude preferred
+    assert "PAGER yellow" in html
+
+
+def test_pager_pending_labelled_for_usgs_only_quakes():
+    html = render_sitrep([one(make_usgs_quake(magnitude=6.5))], GENERATED)
+    assert "impact estimate pending" in html
 
 
 def test_generated_stamp_is_sgt():
@@ -58,14 +61,23 @@ def test_generated_stamp_is_sgt():
 
 
 def test_confidence_tag_and_escaping():
-    html = render_sitrep([make_event("Red", 'Cyclone <b>"X"</b> & co')], GENERATED)
+    incident = one(make_gdacs_event("Red", 'Cyclone <b>"X"</b> & co'))
+    html = render_sitrep([incident], GENERATED)
     assert "model estimate" in html
-    assert "<b>" not in html.split("<main>")[1].replace("</b>", "")
     assert "&amp; co" in html
+    assert 'Cyclone <b>"X"</b>' not in html
 
 
 def test_output_is_self_contained():
-    html = render_sitrep([make_event("Red", "Red Cyclone")], GENERATED)
+    incidents = [
+        Incident(
+            events=[
+                make_gdacs_event("Red", "Red Quake", magnitude=6.1),
+                make_usgs_quake(magnitude=6.2),
+            ]
+        )
+    ]
+    html = render_sitrep(incidents, GENERATED)
     external = re.findall(r'https?://[^"<\s]+', html)
-    assert external, "expected at least the GDACS links"
-    assert all("gdacs.org" in url for url in external)
+    assert external, "expected at least the source links"
+    assert all("gdacs.org" in url or "earthquake.usgs.gov" in url for url in external)

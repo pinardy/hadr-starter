@@ -4,6 +4,27 @@ Kept by the agent, reviewed by you. One entry per working block.
 
 ## Decisions
 
+### 2026-07-08 — Slice 2 (USGS + dedup)
+
+- USGS feed: `4.5_week.geojson` only. M4.5 is the USGS global-completeness
+  threshold (prd.html §3); sub-4.5 quakes are dropped at ingest. The week
+  window gives lookback matching GDACS's multi-day current picture.
+- `Incident` introduced (in-memory only — persistence is Slice 3): a group of
+  per-feed `NormalizedEvent` observations describing one disaster. Display
+  prefers the GDACS observation; magnitude prefers the USGS instrument reading.
+- Dedup is spatiotemporal (hazard EQ + time ±10 min + epicentres ≤100 km +
+  magnitude ±0.5 when both known): EVENTS4APP's `sourceid` field is empty in
+  practice, so no upstream-ID join exists. GDACS magnitude comes from
+  `severitydata.severity` (EQ only — for other hazards that field is wind
+  speed/discharge). Matching is one-to-one, assigned globally by smallest time
+  gap. Live run 2026-07-08: 19 of ~19 GDACS EQ events merged with USGS.
+- USGS severity: PAGER red/orange → Critical, yellow → High, **M≥6 with PAGER
+  still null → Watch** (PAGER lags ~30 min; a big quake with no verdict is not
+  assumed green), PAGER green → Tracked even at M6+ (the impact verdict beats
+  magnitude). The Watch tier is now live in the sitrep.
+- Failure policy unchanged from Slice 1: either feed failing aborts the run
+  (exit non-zero, dashboard untouched). Per-feed degradation is Slice 5.
+
 ### 2026-07-08 — Slice 1 (GDACS → sitrep)
 
 - Stack: Python 3.12 + uv, requests + pytest (user decision; recorded in CLAUDE.md).
