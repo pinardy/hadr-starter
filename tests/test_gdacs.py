@@ -1,17 +1,19 @@
 import json
+from datetime import timezone
 from pathlib import Path
 
 import pytest
 import requests
 
-from sitrep.gdacs import FeedError, decode_payload, fetch_events, parse_events
+from sitrep.gdacs import FeedError, fetch_events, parse_events
+from sitrep.geojson import decode_payload
 from sitrep.model import ALERT_LEVEL_SEVERITY
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def load_fixture():
-    return decode_payload((FIXTURES / "gdacs_events.json").read_bytes())
+    return decode_payload((FIXTURES / "gdacs_events.json").read_bytes(), feed="GDACS")
 
 
 def test_fixture_parses_completely():
@@ -23,17 +25,28 @@ def test_fixture_parses_completely():
 
 def test_parsed_events_hold_invariants():
     for event in parse_events(load_fixture()):
+        assert event.feed == "gdacs"
         assert event.alert_level in ALERT_LEVEL_SEVERITY
         assert event.severity is ALERT_LEVEL_SEVERITY[event.alert_level]
         assert event.event_id > 0
         assert event.hazard
         assert event.report_url.startswith("https://www.gdacs.org")
+        assert event.event_time is not None
+        assert event.event_time.tzinfo is timezone.utc
+        assert event.source_ids == (str(event.event_id),)
+
+
+def test_earthquakes_carry_magnitude_other_hazards_do_not():
+    events = parse_events(load_fixture())
+    quakes = [e for e in events if e.hazard == "EQ"]
+    assert quakes and all(4.0 < e.magnitude < 10.0 for e in quakes)
+    assert all(e.magnitude is None for e in events if e.hazard != "EQ")
 
 
 def test_garbage_payload_raises_feed_error():
     payload = (FIXTURES / "gdacs_garbage.bin").read_bytes()
     with pytest.raises(FeedError):
-        decode_payload(payload)
+        decode_payload(payload, feed="GDACS")
 
 
 @pytest.mark.parametrize(
@@ -48,7 +61,7 @@ def test_garbage_payload_raises_feed_error():
 )
 def test_malformed_collections_raise_feed_error(payload):
     with pytest.raises(FeedError):
-        decode_payload(payload)
+        decode_payload(payload, feed="GDACS")
 
 
 def test_network_error_raises_feed_error(monkeypatch):

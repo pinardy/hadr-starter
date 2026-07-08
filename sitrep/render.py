@@ -1,4 +1,4 @@
-"""Render normalised events into the self-contained sitrep dashboard."""
+"""Render deduplicated incidents into the self-contained sitrep dashboard."""
 
 from __future__ import annotations
 
@@ -6,14 +6,19 @@ import html
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from sitrep.model import NormalizedEvent, Severity
+from sitrep.model import Incident, Severity
 
 SGT = ZoneInfo("Asia/Singapore")
 
 SEVERITY_COLORS = {
     Severity.CRITICAL: "#c0392b",
     Severity.HIGH: "#d97b0d",
+    Severity.WATCH: "#b8960c",
 }
+
+SHOWN = (Severity.CRITICAL, Severity.HIGH, Severity.WATCH)
+
+FEED_LABELS = {"gdacs": "GDACS", "usgs": "USGS"}
 
 _PAGE = """<!doctype html>
 <html lang="en">
@@ -44,8 +49,8 @@ _PAGE = """<!doctype html>
 <body>
 <main>
 <h1>HADR Morning Sitrep</h1>
-<p class="meta">Generated {generated} SGT · source: GDACS · alert levels are automated model
-estimates, not confirmed impact</p>
+<p class="meta">Generated {generated} SGT · sources: GDACS + USGS · alert levels are automated
+model estimates, not confirmed impact</p>
 {body}
 <footer>{footer}</footer>
 </main>
@@ -53,21 +58,26 @@ estimates, not confirmed impact</p>
 </html>
 """
 
+_TRUSTED_LINK_PREFIXES = (
+    "https://www.gdacs.org",
+    "https://earthquake.usgs.gov",
+)
 
-def render_sitrep(events: list[NormalizedEvent], generated_at: datetime) -> str:
-    critical = [e for e in events if e.severity is Severity.CRITICAL]
-    high = [e for e in events if e.severity is Severity.HIGH]
-    tracked_count = len(events) - len(critical) - len(high)
+
+def render_sitrep(incidents: list[Incident], generated_at: datetime) -> str:
+    shown = {sev: [i for i in incidents if i.severity is sev] for sev in SHOWN}
+    tracked_count = len(incidents) - sum(len(v) for v in shown.values())
     local = generated_at.astimezone(SGT)
 
-    if critical or high:
-        body = _section("Critical", critical) + _section("High", high)
+    if any(shown.values()):
+        body = "".join(_section(sev.value, shown[sev]) for sev in SHOWN)
     else:
-        body = '<p class="quiet">No Critical or High events in the current GDACS picture.</p>'
+        body = '<p class="quiet">No Critical, High or Watch incidents in the current picture.</p>'
 
     footer = (
-        f"{tracked_count} further event(s) at Green alert level are tracked but not shown. "
-        f'Data: <a href="https://www.gdacs.org/">GDACS</a> (EU/UN), automated multi-hazard alerts.'
+        f"{tracked_count} further incident(s) at Tracked level are not shown. "
+        f'Data: <a href="https://www.gdacs.org/">GDACS</a> (EU/UN) and '
+        f'<a href="https://earthquake.usgs.gov/">USGS</a>, deduplicated.'
     )
     return _PAGE.format(
         date=html.escape(local.strftime("%d %b %Y")),
@@ -77,31 +87,54 @@ def render_sitrep(events: list[NormalizedEvent], generated_at: datetime) -> str:
     )
 
 
-def _section(title: str, events: list[NormalizedEvent]) -> str:
-    if not events:
+def _section(title: str, incidents: list[Incident]) -> str:
+    if not incidents:
         return ""
-    items = "\n".join(_event_card(e) for e in sorted(events, key=lambda e: -e.alert_score))
-    return f"<h2>{title} ({len(events)})</h2>\n{items}\n"
+    ranked = sorted(incidents, key=lambda i: (-i.alert_score, -(i.magnitude or 0)))
+    items = "\n".join(_incident_card(i) for i in ranked)
+    return f"<h2>{title} ({len(incidents)})</h2>\n{items}\n"
 
 
-def _event_card(event: NormalizedEvent) -> str:
-    color = SEVERITY_COLORS[event.severity]
-    where = event.country or "multiple / offshore"
-    if event.iso3:
-        where += f" ({event.iso3})"
-    link = (
-        f'<a href="{html.escape(event.report_url, quote=True)}">GDACS report</a>'
-        if event.report_url.startswith("https://www.gdacs.org")
+def _incident_card(incident: Incident) -> str:
+    primary = incident.primary
+    color = SEVERITY_COLORS[incident.severity]
+    where = primary.country or "multiple / offshore"
+    if primary.iso3:
+        where += f" ({primary.iso3})"
+
+    facts = [html.escape(primary.hazard_label), html.escape(where)]
+    if incident.magnitude is not None:
+        facts.append(f"M {incident.magnitude:g}")
+    if primary.alert_level:
+        facts.append(f"alert score {incident.alert_score:g}")
+    facts.append(
+        f"PAGER {html.escape(incident.pager_alert)}"
+        if incident.pager_alert
+        else "impact estimate pending"
+        if primary.feed == "usgs"
         else ""
     )
-    glide = f" · GLIDE {html.escape(event.glide)}" if event.glide else ""
+    if primary.glide:
+        facts.append(f"GLIDE {html.escape(primary.glide)}")
+
+    links = " · ".join(
+        f'<a href="{html.escape(e.report_url, quote=True)}">{FEED_LABELS.get(e.feed, e.feed)}</a>'
+        for e in incident.events
+        if e.report_url.startswith(_TRUSTED_LINK_PREFIXES)
+    )
+    dates = (
+        f"<p>{html.escape(primary.from_date)} → {html.escape(primary.to_date)} (UTC) · "
+        if primary.from_date
+        else f"<p>{primary.event_time:%Y-%m-%dT%H:%M:%S} (UTC) · "
+        if primary.event_time
+        else "<p>"
+    )
     return (
         f'<div class="event">\n'
-        f'<h3><span class="chip" style="background:{color}">{event.severity.value}</span>'
-        f"{html.escape(event.name)}"
+        f'<h3><span class="chip" style="background:{color}">{incident.severity.value}</span>'
+        f"{html.escape(primary.name)}"
         f'<span class="tag">model estimate</span></h3>\n'
-        f"<p>{html.escape(event.hazard_label)} · {html.escape(where)} · "
-        f"alert score {event.alert_score:g}{glide}</p>\n"
-        f"<p>{html.escape(event.from_date)} → {html.escape(event.to_date)} (UTC) · {link}</p>\n"
+        f"<p>{' · '.join(f for f in facts if f)}</p>\n"
+        f"{dates}sources: {links}</p>\n"
         f"</div>"
     )

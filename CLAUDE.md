@@ -12,8 +12,10 @@ Setup: `uv sync`. Run the pipeline: `uv run python -m sitrep`.
 ## Conventions
 
 - The product spec is `prd.html`; build it slice by slice in the order it defines.
-- `NormalizedEvent` (sitrep/model.py) is the only shape that crosses module
-  boundaries — feed-specific fields stay inside the feed client.
+- `NormalizedEvent` and `Incident` (sitrep/model.py) are the only shapes that
+  cross module boundaries — feed-specific fields stay inside the feed client.
+  `NormalizedEvent` is one feed's observation; `Incident` is the deduplicated
+  group describing one real-world disaster.
 - Feeds are parsed defensively: an unusable response raises `FeedError` and the
   run exits non-zero leaving `dashboard.html` untouched; a single broken feature
   is skipped with a warning. Never render a sitrep from a half-parsed feed.
